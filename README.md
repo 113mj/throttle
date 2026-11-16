@@ -67,6 +67,16 @@ python src/train_features.py    # 실험 5: 이력 피처, 라벨 변형 모델 
 python src/run_experiments.py   # 실험 1~7 (~45초)
 ```
 
+테스트는 데이터 없이 작은 가짜 데이터로 돌아갑니다 (~3초).
+
+```bash
+pytest
+```
+
+- `test_leak.py`: 이력 피처가 과거 정보만 쓰는지(미래 행을 붙여도 값이 그대로인지), 사용자 샘플링과 날짜 분할
+- `test_calibration.py`: 다운샘플링 보정식, ECE, 인코더 저장/로드
+- `test_controllers.py`: PID가 덜 쓰면 임계값을 낮추고 더 쓰면 올리는지, 지연 보정 피드백이 실제 전환율을 맞히는지, 부풀려진 점수에서 PID가 며칠 안에 회복하는지
+
 랜덤 시드를 고정했고, 같은 명령을 다시 실행하면 실험 결과 CSV가 같게 나오는 것을 확인했습니다.
 
 ## 폴더 구조
@@ -81,6 +91,7 @@ throttle/
 │   ├── controllers.py       # 고정 임계값, 페이싱, PID, 성과 피드백 PID
 │   ├── train_features.py    # 실험 5: 사용자 이력 피처, 라벨 변형
 │   └── run_experiments.py   # 실험 1~7 일괄 실행
+├── tests/                   # 누출 검사, 보정식, 컨트롤러 테스트 (pytest)
 ├── reports/
 │   ├── REPORT.md            # 실험 리포트
 │   ├── *.csv                # 실험 결과 표

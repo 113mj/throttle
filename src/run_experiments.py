@@ -10,8 +10,12 @@
 5. 모델 개선 -> 제어 성과: 이력 피처 모델을 PID 에 넣었을 때 (src/train_features.py 먼저 실행)
 6. 신뢰구간: 실험 1, 2, 5 의 주요 차이를 캠페인 단위 / 날짜 단위 블록 부트스트랩으로
 7. 지연 보정 성과 피드백: 효율 하한선 + 하루 1번 "관측 전환 / 기대 관측 전환" 으로 점수 보정
+
+MLflow (선택): 실험마다 experiment "simulation" 에 run 하나 (결과 CSV, 그래프).
+실험 5 는 train_features.py 가 만든 변형별 run 에 시뮬레이션 성과(sim_*)를 덧붙인다.
 """
 import copy
+import json
 import sys
 from functools import lru_cache
 from pathlib import Path
@@ -20,6 +24,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
 
+import tracking
 from controllers import PID, FeedbackPID, FixedThreshold, Pacing
 from simulator import (CONTROLLERS, N_INT, SIM_DAYS, Market, build_market, plot_curves,
                        simulate, summarize)
@@ -59,11 +64,13 @@ def save(fig, name: str) -> None:
     fig.tight_layout()
     fig.savefig(FIG / name, dpi=150, facecolor=SURFACE)
     plt.close(fig)
+    tracking.log_artifact(FIG / name)
     print("  saved figures/" + name)
 
 
 def show(df: pd.DataFrame, name: str) -> None:
     df.to_csv(REPORTS / name, index=False)
+    tracking.log_artifact(REPORTS / name)
     print(df.round(4).to_string(index=False))
     print("  saved " + name)
 
@@ -352,6 +359,14 @@ def exp5() -> None:
     table["share_of_gap"] = (table.conversions - lo) / (hi - lo)   # 바닥(0) ~ 천장(1) 중 위치
     for col in ("conv_label_sum", "conv_last_touch"):
         table[col + "_vs_base"] = table[col] / base[col] - 1
+    # 학습 run 에 시뮬레이션 성과를 붙여, MLflow 에서 AUC 와 실제 성과를 한 표로 본다
+    ids_file = ROOT / "artifacts/exp5_mlflow_runs.json"
+    run_ids = json.loads(ids_file.read_text()) if ids_file.exists() else {}
+    for r in table.itertuples():
+        tracking.log_metrics_to(run_ids.get(r.model), {
+            "sim_conversions": r.conversions, "sim_conv_vs_base": r.conv_vs_base,
+            "sim_cpa_x1000": r.cpa_x1000, "sim_impr_per_conversion": r.impr_per_conversion,
+            "sim_pacing_mae_pp": r.pacing_mae_pp})
     show(table[["model", "auc", "conversions", "conv_vs_base", "share_of_gap", "impr_per_conversion",
                 "conv_label_sum", "conv_label_sum_vs_base", "conv_last_touch", "conv_last_touch_vs_base",
                 "cpa_x1000", "budget_used", "pacing_mae_pp", "early_depletion"]], "exp5_features.csv")
@@ -578,4 +593,5 @@ EXPERIMENTS = {"1": exp1, "2": exp2, "3": exp3, "4": exp4, "5": exp5, "6": exp6,
 if __name__ == "__main__":
     FIG.mkdir(parents=True, exist_ok=True)
     for key in sys.argv[1:] or EXPERIMENTS:
-        EXPERIMENTS[key]()
+        with tracking.run("simulation", f"exp{key}", tags={"seed": SEED}):
+            EXPERIMENTS[key]()

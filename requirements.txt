@@ -8,3 +8,4 @@ onnx==1.17.0
 onnxruntime==1.21.1
 matplotlib==3.8.0
 pytest==7.4.0
+mlflow==3.18.0     # 선택: 실험 기록

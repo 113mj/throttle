@@ -6,13 +6,18 @@
 출력:
   artifacts/preds_features.parquet  변형별 val/test 예측 + 비교 기준(oracle, cost_only)
   reports/exp5_model_metrics.csv
+  MLflow (선택)                     experiment "exp5-features": 변형별 run (피처, 라벨, 모델 지표).
+                                    run_experiments.py 5 가 같은 run 에 시뮬레이션 성과를 덧붙인다
+  artifacts/exp5_mlflow_runs.json   변형 이름 -> MLflow run id
 """
+import json
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 import torch
 
+import tracking
 from train import (CAT_COLS, SEED, fit_encoders, encode, metrics, predict_logit, sigmoid,
                    train_mlp)
 
@@ -40,6 +45,8 @@ VARIANTS = {
 }
 # 라벨을 "전환 직전 마지막 노출만 1" 로 바꾼 변형. 평가 지표(AUC 등)는 비교를 위해 원래 라벨로 계산
 LAST_TOUCH = {"lasttouch", "+history lasttouch"}
+EXPERIMENT = "exp5-features"
+RUN_IDS = ART / "exp5_mlflow_runs.json"
 
 
 def history_features(df: pd.DataFrame) -> pd.DataFrame:
@@ -88,6 +95,11 @@ def numeric(h: pd.DataFrame, feats: list, stats: dict | None = None):
 
 
 def main() -> None:
+    with tracking.run(EXPERIMENT, "train_features", params={"seed": SEED, "val_days": VAL_DAYS}):
+        _main()
+
+
+def _main() -> None:
     torch.set_num_threads(4)
     df = pd.read_parquet(ROOT / "data/sample.parquet")
     h = history_features(df)
@@ -106,7 +118,7 @@ def main() -> None:
     base = {k: encode(df.iloc[i], enc) for k, i in idx.items()}
 
     out = {k: pd.DataFrame({"row_id": df.index[i], "part": k}) for k, i in idx.items() if k != "fit"}
-    rows = []
+    rows, run_ids = [], {}
     for name, feats in VARIANTS.items():
         torch.manual_seed(SEED)
         np.random.seed(SEED)
@@ -121,11 +133,18 @@ def main() -> None:
         sizes = [len(enc["vocab"][c]) + 1 for c in CAT_COLS] + ([25] if "hour" in feats else [])
         print(f"\n[{name}] numeric={X['fit'][1].shape[1]} categorical={len(sizes)}")
         yy = y_last if name in LAST_TOUCH else y
-        model = train_mlp(sizes, X["fit"], yy["fit"], X["val"], yy["val"], n_num=X["fit"][1].shape[1])
-        for k in ("val", "test"):
-            p = sigmoid(predict_logit(model, *X[k]))
-            out[k][name] = p.astype(np.float32)
-            rows.append({"variant": name, "split": k, **metrics(p, y[k])})
+        params = {"model": "MLP", "features": ",".join(feats) or "none",
+                  "label": "last_touch" if name in LAST_TOUCH else "conversion_30d",
+                  "n_numeric": X["fit"][1].shape[1], "n_categorical": len(sizes)}
+        with tracking.run(EXPERIMENT, name, params=params) as run_id:
+            run_ids[name] = run_id
+            model = train_mlp(sizes, X["fit"], yy["fit"], X["val"], yy["val"], n_num=X["fit"][1].shape[1])
+            for k in ("val", "test"):
+                p = sigmoid(predict_logit(model, *X[k]))
+                out[k][name] = p.astype(np.float32)
+                m = metrics(p, y[k])   # 라벨을 바꾼 변형도 원래 라벨로 평가
+                rows.append({"variant": name, "split": k, **m})
+                tracking.log_metrics({f"{k}_{key}": v for key, v in m.items()})
 
     # 비교 기준: 모델이 없는 경우(전환율 상수 -> 점수 = 1/비용), 정답을 아는 경우
     for k, i in idx.items():
@@ -133,6 +152,10 @@ def main() -> None:
             continue
         out[k]["cost_only"] = np.float32(y["fit"].mean())
         out[k]["oracle"] = np.clip(y[k], 1e-3, 1).astype(np.float32)
+    # 비교 기준도 run 으로 남겨, MLflow 표에서 바닥/천장과 함께 시뮬레이션 성과를 비교할 수 있게 한다
+    for name, model in (("cost_only", "none (score = 1 / cost)"), ("oracle", "true label")):
+        with tracking.run(EXPERIMENT, name, params={"model": model}) as run_id:
+            run_ids[name] = run_id
     preds = pd.concat([out["val"], out["test"]], ignore_index=True)
     preds["mlp"] = preds["base"]          # 시뮬레이터 기준 임계값용 (REF_PRED)
     preds.to_parquet(ART / "preds_features.parquet", index=False)
@@ -141,6 +164,9 @@ def main() -> None:
     test = table[table.split == "test"].set_index("variant")
     table["auc_gain_vs_base"] = table.auc - table.split.map(table[table.variant == "base"].set_index("split").auc)
     table.to_csv(REPORTS / "exp5_model_metrics.csv", index=False)
+    tracking.log_artifact(REPORTS / "exp5_model_metrics.csv")
+    if tracking.enabled():
+        RUN_IDS.write_text(json.dumps(run_ids, indent=1))
     print("\n" + test[["auc", "logloss", "ece", "mean_pred", "actual_rate"]].round(4).to_string())
     print("saved artifacts/preds_features.parquet, reports/exp5_model_metrics.csv")
 

@@ -30,6 +30,7 @@ flowchart LR
 - **예측 모델**: 범주형 임베딩 + MLP. 로지스틱 회귀를 비교 기준으로 함께 학습했고, temperature scaling, isotonic, 다운샘플링 보정식을 비교했습니다.
 - **점수**: pCVR만으로 고르면 비싼 노출만 골라 무작위보다 CPA가 나빴습니다(pCVR 상위 20% 노출의 평균 비용이 하위 20%의 12배). 그래서 `pCVR × 목표CPA ≥ 비용`과 같은 pCVR ÷ 비용을 씁니다.
 - **컨트롤러**: 고정 임계값, 확률적 페이싱, PID(로그 스케일 임계값, 목표 누적 소진 대비 오차), 그리고 PID 바깥에 하루 1번 전환 지연을 감안해 점수를 다시 보정하는 성과 피드백 루프
+- **실험 기록**: 학습과 시뮬레이션 결과를 MLflow에 남깁니다. 실험 5에서는 모델 지표(AUC)와 시뮬레이션 성과(고유 전환)를 같은 run에 기록해서, 두 지표가 어긋나는 것을 표 하나로 볼 수 있습니다.
 - **서빙**: sigmoid와 보정식을 포함해 ONNX로 내보냈습니다. CPU 1스레드, 배치 1 기준 초당 82,000건으로, 하루 3,000만 건(초당 약 350건)의 200배 이상입니다.
 
 ## 실험
@@ -67,6 +68,22 @@ python src/train_features.py    # 실험 5: 이력 피처, 라벨 변형 모델 
 python src/run_experiments.py   # 실험 1~7 (~45초)
 ```
 
+### 실험 기록 보기 (MLflow)
+
+MLflow가 설치돼 있으면 위 명령들이 자동으로 기록합니다(없으면 기록만 건너뛰고 결과는 같습니다).
+
+```bash
+mlflow ui --backend-store-uri sqlite:///mlflow.db   # http://localhost:5000
+```
+
+| experiment | run | 기록 내용 |
+|---|---|---|
+| `pcvr-calibration` | 모델 × 보정 방식 8개 | 하이퍼파라미터, epoch별 val logloss, AUC·LogLoss·ECE, 신뢰도 곡선 |
+| `exp5-features` | 피처·라벨 변형 11개 + 바닥(cost_only)·천장(oracle) | 피처 목록, 라벨 종류, 모델 지표, 시뮬레이션 성과(`sim_conversions` 등) |
+| `simulation` | 실험 1~7 | 결과 CSV, 그래프 |
+
+`exp5-features`를 `test_auc`로 정렬하면 `sim_conversions` 순서와 맞지 않습니다. AUC가 가장 높은 모델(0.860)보다 AUC가 가장 낮은 마지막 노출 라벨 모델(0.813)이 전환이 많습니다.
+
 테스트는 데이터 없이 작은 가짜 데이터로 돌아갑니다 (~3초).
 
 ```bash
@@ -90,7 +107,8 @@ throttle/
 │   ├── simulator.py         # 로그 시간순 재생 시뮬레이터
 │   ├── controllers.py       # 고정 임계값, 페이싱, PID, 성과 피드백 PID
 │   ├── train_features.py    # 실험 5: 사용자 이력 피처, 라벨 변형
-│   └── run_experiments.py   # 실험 1~7 일괄 실행
+│   ├── run_experiments.py   # 실험 1~7 일괄 실행
+│   └── tracking.py          # MLflow 기록 (설치돼 있을 때만)
 ├── tests/                   # 누출 검사, 보정식, 컨트롤러 테스트 (pytest)
 ├── reports/
 │   ├── REPORT.md            # 실험 리포트

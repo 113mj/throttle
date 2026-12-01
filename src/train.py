@@ -13,6 +13,8 @@
   artifacts/                    모델, 인코더, 보정기, val/sim 예측값
   reports/model_metrics.csv     AUC, LogLoss, ECE, 평균 예측 vs 실제
   reports/figures/reliability.png
+  MLflow (선택)                 experiment "pcvr-calibration": 하이퍼파라미터, epoch 별 val logloss,
+                                모델 x 보정 방식별 지표 (src/tracking.py)
 """
 import json
 import pickle
@@ -28,6 +30,8 @@ from scipy.optimize import minimize_scalar
 from sklearn.isotonic import IsotonicRegression
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import log_loss, roc_auc_score
+
+import tracking
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "data/sample.parquet"
@@ -119,8 +123,10 @@ def downsample_negatives(n_rows: int, y: np.ndarray, rate: float) -> np.ndarray:
     return np.flatnonzero(keep)
 
 
-def train_mlp(sizes, fit_x, fit_y, val_x, val_y, logit_offset: float = 0.0, n_num: int = 2) -> PCVRNet:
-    """logit_offset: early stopping 판단 시 val 로짓에 더할 값 (다운샘플링 보정용)."""
+def train_mlp(sizes, fit_x, fit_y, val_x, val_y, logit_offset: float = 0.0, n_num: int = 2,
+              log_key: str = "val_logloss") -> PCVRNet:
+    """logit_offset: early stopping 판단 시 val 로짓에 더할 값 (다운샘플링 보정용).
+    log_key: 열린 MLflow run 이 있으면 epoch 별 val logloss 를 이 이름으로 기록."""
     model = PCVRNet(sizes, n_num)
     opt = torch.optim.Adam(model.parameters(), lr=LR)
     loss_fn = nn.BCEWithLogitsLoss()
@@ -136,6 +142,7 @@ def train_mlp(sizes, fit_x, fit_y, val_x, val_y, logit_offset: float = 0.0, n_nu
             opt.step()
         val_ll = log_loss(val_y, sigmoid(predict_logit(model, *val_x) + logit_offset))
         print(f"  epoch {epoch}: val logloss {val_ll:.5f}")
+        tracking.log_metrics({log_key: val_ll}, step=epoch)
         if val_ll < best - 1e-5:
             best, bad = val_ll, 0
             best_state = {k: v.clone() for k, v in model.state_dict().items()}
@@ -181,7 +188,24 @@ def metrics(p: np.ndarray, y: np.ndarray) -> dict:
 
 # ---------- 메인 ----------
 
+HPARAMS = {"seed": SEED, "val_days": VAL_DAYS, "min_count": MIN_COUNT, "emb_dim": EMB_DIM,
+           "hidden": str(HIDDEN), "batch": BATCH, "lr": LR, "max_epochs": MAX_EPOCHS,
+           "patience": PATIENCE, "neg_rate": NEG_RATE, "ece_bins": ECE_BINS}
+# 예측 변형 -> (기반 모델, 보정 방식). MLflow 에서 이 두 축으로 비교한다
+VARIANT_PARAMS = {
+    "LR": ("LR", "none"), "LR + temp": ("LR", "temperature"),
+    "MLP": ("MLP", "none"), "MLP + temp": ("MLP", "temperature"), "MLP + isotonic": ("MLP", "isotonic"),
+    "MLP-ds": ("MLP-ds", "none"), "MLP-ds + formula": ("MLP-ds", "downsampling formula"),
+    "MLP-ds + isotonic": ("MLP-ds", "isotonic"),
+}
+
+
 def main() -> None:
+    with tracking.run("pcvr-calibration", "train", params=HPARAMS):
+        _main()
+
+
+def _main() -> None:
     torch.manual_seed(SEED)
     np.random.seed(SEED)
     torch.set_num_threads(4)
@@ -206,7 +230,7 @@ def main() -> None:
     lr_logit = {k: lr.decision_function(to_sparse(*X[k], sizes)) for k in ("val", "test")}
 
     print("MLP ...")
-    model = train_mlp(sizes, X["fit"], Y["fit"], X["val"], Y["val"])
+    model = train_mlp(sizes, X["fit"], Y["fit"], X["val"], Y["val"], log_key="mlp_val_logloss")
     mlp_logit = {k: predict_logit(model, *X[k]) for k in ("val", "test")}
 
     # 실무에서 흔한 음성 다운샘플링 학습 -> 확률이 부풀려진 모델 (실험 2 용)
@@ -214,7 +238,7 @@ def main() -> None:
     ds_offset = float(np.log(NEG_RATE))  # q/(q+(1-q)/w) 보정식 == 로짓 + log(w)
     print(f"MLP-ds (negatives {NEG_RATE:.0%}): {len(ds):,} rows, cvr={Y['fit'][ds].mean():.2%}")
     model_ds = train_mlp(sizes, tuple(x[ds] for x in X["fit"]), Y["fit"][ds],
-                         X["val"], Y["val"], logit_offset=ds_offset)
+                         X["val"], Y["val"], logit_offset=ds_offset, log_key="mlp_ds_val_logloss")
     ds_logit = {k: predict_logit(model_ds, *X[k]) for k in ("val", "test")}
 
     # 보정기는 val 에서만 학습한다
@@ -244,6 +268,12 @@ def main() -> None:
     table.to_csv(REPORTS / "model_metrics.csv", index=False)
     with pd.option_context("display.width", 200, "display.float_format", "{:.4f}".format):
         print(table)
+    tracking.log_metrics({"temperature_lr": t_lr, "temperature_mlp": t_mlp})
+    for m, (base_model, calib) in VARIANT_PARAMS.items():
+        with tracking.run("pcvr-calibration", m, params={"base_model": base_model, "calibration": calib}):
+            for r in table[table.model == m].itertuples():
+                tracking.log_metrics({f"{r.split}_{k}": getattr(r, k)
+                                      for k in ("auc", "logloss", "ece", "mean_pred", "actual_rate")})
 
     # ---- 저장 ----
     ART.mkdir(exist_ok=True)
@@ -269,6 +299,9 @@ def main() -> None:
     plot_reliability(preds, Y["test"], REPORTS / "figures/reliability_downsampled.png",
                      {"MLP-ds": "#2a78d6", "MLP-ds + formula": "#eb6834", "MLP-ds + isotonic": "#1baf7a"},
                      f"Negative downsampling ({NEG_RATE:.0%}) model, sim period")
+    for f in (REPORTS / "model_metrics.csv", REPORTS / "figures/reliability.png",
+              REPORTS / "figures/reliability_downsampled.png", ART / "calibration.json"):
+        tracking.log_artifact(f)
 
 
 def plot_reliability(preds: dict, y: np.ndarray, path: Path, colors: dict, title: str) -> None:
